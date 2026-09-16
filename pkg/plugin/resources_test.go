@@ -61,3 +61,12 @@ func TestExecuteCommandRejectsNullRequestBody(t *testing.T) {
 		t.Fatalf("expected status %d, got %d: %s", http.StatusBadRequest, rec.Code, rec.Body.String())
 	}
 }
+
+func TestParameterPathValueFormatsAggregateAndArrayMembers(t *testing.T) {
+	got := parameterPathValue("/drone/Motors", []string{"[0]", "rpm"})
+	want := "/drone/Motors[0].rpm"
+
+	if got != want {
+		t.Fatalf("expected %q, got %q", want, got)
+	}
+}
