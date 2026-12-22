@@ -30,6 +30,22 @@ type Multiplexer struct {
 	Secure    *config.YamcsSecureConfiguration
 
 	SyncMux sync.RWMutex
+
+	// collisions holds the discovered endpoint ID conflicts already logged
+	// (see warnCollision). Guarded by SyncMux.
+	collisions map[string]bool
+
+	// life is cancelled by Dispose; background discovery runs under it, so
+	// no listing outlives the Multiplexer. Made on first use (see lifetime).
+	life     context.Context
+	stopLife context.CancelFunc
+	lifeOnce sync.Once
+}
+
+// lifetime returns a context cancelled when the Multiplexer is disposed.
+func (mux *Multiplexer) lifetime() context.Context {
+	mux.lifeOnce.Do(func() { mux.life, mux.stopLife = context.WithCancel(context.Background()) })
+	return mux.life
 }
 
 // hostEndpoint pairs an endpoint's config ID with the endpoint itself, for
@@ -264,7 +280,7 @@ func (mux *Multiplexer) finishHostConnect(ctx context.Context, hostID string, ho
 		return
 	}
 
-	mux.discoverEndpoints(hostID, host)
+	mux.discoverEndpoints(hostID, host, nil)
 
 	mux.SyncMux.RLock()
 	var hostEndpoints []hostEndpoint
@@ -371,7 +387,7 @@ func (mux *Multiplexer) connectHostSync(
 		return
 	}
 
-	hostEndpoints = append(hostEndpoints, mux.discoverEndpoints(hostID, host)...)
+	hostEndpoints = append(hostEndpoints, mux.discoverEndpoints(hostID, host, nil)...)
 	for _, e := range hostEndpoints {
 		mux.connectEndpoint(ctx, e.ID, e.Endpoint, host, cli, subscribe, endpointErrors)
 	}
@@ -441,15 +457,28 @@ func (mux *Multiplexer) connectEndpoint(
 	}
 }
 
+// Dispose stops background discovery (cancelling a listing in flight), the
+// hosts' connection managers and clients, and retires every endpoint so
+// streams still using them end.
 func (mux *Multiplexer) Dispose() {
-	for _, host := range mux.Hosts {
+	mux.lifetime()
+	mux.stopLife()
+
+	mux.SyncMux.Lock()
+	hosts, endpoints := mux.Hosts, mux.Endpoints
+	mux.Hosts = make(map[string]*YamcsHost)
+	mux.Endpoints = make(map[string]*YamcsEndpoint)
+	mux.SyncMux.Unlock()
+
+	for _, ep := range endpoints {
+		ep.retire()
+	}
+	for _, host := range hosts {
 		host.stopConnectionManager()
 		if host.Client != nil {
 			host.Client.Close()
 		}
 	}
-	mux.Hosts = make(map[string]*YamcsHost)
-	mux.Endpoints = make(map[string]*YamcsEndpoint)
 }
 
 // GetSecureData returns the secure (credential) configuration for a given

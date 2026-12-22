@@ -27,60 +27,180 @@ func (host *YamcsHost) hasRunningInstance(name string) bool {
 	return ok && hi.Instance.GetState() == instances.YamcsInstance_RUNNING
 }
 
-// discoverEndpoints makes an endpoint for each running instance of a host
-// with DiscoverInstances that does not have one yet. The endpoint's ID is
-// the instance's name or its alias, and it uses the default (realtime)
-// processor. If a discovered endpoint's instance is gone from its old host
-// (connected, but no longer listing it) and runs on this one, the endpoint
-// is moved here. Endpoints configured by hand are never replaced. Called
-// after resolveHostInstances; returns the new endpoints, not yet connected.
-func (mux *Multiplexer) discoverEndpoints(hostID string, host *YamcsHost) []hostEndpoint {
+// runningInstances returns the names of the host's running instances, as of
+// its last listing.
+func (host *YamcsHost) runningInstances() map[string]bool {
+	host.mu.RLock()
+	defer host.mu.RUnlock()
+	running := make(map[string]bool, len(host.Instances))
+	for name, hi := range host.Instances {
+		if hi.Instance.GetState() == instances.YamcsInstance_RUNNING {
+			running[name] = true
+		}
+	}
+	return running
+}
+
+// staleSubscriptions names an instance whose subscriptions on a host belong
+// to an endpoint that has been retired.
+type staleSubscriptions struct {
+	host     *YamcsHost
+	instance string
+}
+
+// discoverEndpoints keeps the endpoints of a host with DiscoverInstances in
+// line with its last listing, and returns the endpoints it made, not yet
+// connected:
+//   - each running instance without an endpoint gets one; its ID is the
+//     instance's name or its alias, on the default (realtime) processor;
+//   - a discovered endpoint whose instance is gone from its old host
+//     (connected, but no longer running it) and runs on this one moves here;
+//   - wasRunning is the host's running instances as of the listing before
+//     (nil if unknown): a discovered endpoint whose instance started or
+//     stopped since is replaced, so its streams start over;
+//   - a discovered endpoint whose instance this host no longer lists is
+//     removed.
+//
+// An endpoint that is replaced or removed is retired, which ends its streams,
+// and its instance's subscriptions on its host are halted. Endpoints
+// configured by hand are never replaced. Called after resolveHostInstances.
+func (mux *Multiplexer) discoverEndpoints(hostID string, host *YamcsHost, wasRunning map[string]bool) []hostEndpoint {
 	if host.Configuration == nil || !host.Configuration.DiscoverInstances {
 		return nil
 	}
 	host.mu.RLock()
-	names := make([]string, 0, len(host.Instances))
+	listed := make(map[string]bool, len(host.Instances))
+	var names []string
 	for name, hi := range host.Instances {
+		listed[name] = true
 		if hi.Instance.GetState() == instances.YamcsInstance_RUNNING {
 			names = append(names, name)
 		}
 	}
 	host.mu.RUnlock()
 	sort.Strings(names)
+	running := make(map[string]bool, len(names))
+	for _, name := range names {
+		running[name] = true
+	}
+
+	var made []hostEndpoint
+	var stale []staleSubscriptions
+	retire := func(ep *YamcsEndpoint) {
+		ep.retire()
+		if h := ep.GetHost(); h != nil {
+			stale = append(stale, staleSubscriptions{host: h, instance: ep.Configuration.Instance})
+		}
+	}
 
 	mux.SyncMux.Lock()
-	defer mux.SyncMux.Unlock()
-	var made []hostEndpoint
+	if mux.lifetime().Err() != nil {
+		// Disposed: the maps are being torn down.
+		mux.SyncMux.Unlock()
+		return nil
+	}
 	for _, name := range names {
 		id := host.Configuration.EndpointID(name)
 		if old, ok := mux.Endpoints[id]; ok {
-			if !old.Discovered || old.GetHost() == host {
+			switch {
+			case !old.Discovered:
+				mux.warnCollision(id, host, name, "Discovered instance has the ID of a configured endpoint, keeping the configured one")
 				continue
-			}
-			if oldHost := old.GetHost(); oldHost != nil && oldHost.hasRunningInstance(old.Configuration.Instance) {
-				backend.Logger.Warn("Instance discovered on two hosts, keeping the first", "endpoint", id, "host", host.Name(), "other", oldHost.Name())
+			case old.GetHost() == host && old.Configuration.Instance != name:
+				mux.warnCollision(id, host, name, "Two instances of a host map to the same endpoint ID, keeping the first", "other", old.Configuration.Instance)
 				continue
+			case old.GetHost() == host:
+				if wasRunning == nil || wasRunning[name] {
+					mux.resolveCollision(id, host, name)
+					continue
+				}
+				backend.Logger.Info("Discovered instance restarted, replacing its endpoint", "endpoint", id, "host", host.Name())
+			default:
+				if oldHost := old.GetHost(); oldHost != nil && oldHost.hasRunningInstance(old.Configuration.Instance) {
+					mux.warnCollision(id, host, name, "Instance discovered on two hosts, keeping the first", "other", oldHost.Name())
+					continue
+				}
+				backend.Logger.Info("Discovered endpoint moved", "endpoint", id, "host", host.Name())
 			}
-			backend.Logger.Info("Discovered endpoint moved", "endpoint", id, "host", host.Name())
+			retire(old)
 		}
-		cfg := &config.YamcsEndpointConfiguration{ID: id, Name: id, Host: hostID, Instance: name}
-		ep := mux.newEndpoint(id, cfg, host)
-		ep.Discovered = true
+		mux.resolveCollision(id, host, name)
+		ep := mux.newDiscoveredEndpoint(id, hostID, name, host)
 		mux.Endpoints[id] = ep
 		made = append(made, hostEndpoint{ID: id, Endpoint: ep})
+	}
+	for id, ep := range mux.Endpoints {
+		if !ep.Discovered || ep.GetHost() != host || ep.IsRetired() {
+			continue
+		}
+		name := ep.Configuration.Instance
+		switch {
+		case !listed[name]:
+			backend.Logger.Info("Discovered instance is gone, removing its endpoint", "endpoint", id, "host", host.Name())
+			retire(ep)
+			delete(mux.Endpoints, id)
+		case !running[name] && (wasRunning == nil || wasRunning[name]):
+			// Stopped: keep the ID (shown offline) but end its streams.
+			backend.Logger.Info("Discovered instance stopped, replacing its endpoint", "endpoint", id, "host", host.Name())
+			retire(ep)
+			mux.Endpoints[id] = mux.newDiscoveredEndpoint(id, hostID, name, host)
+		}
+	}
+	mux.SyncMux.Unlock()
+
+	// Outside the lock: halting sends a cancel per subscription. Done before
+	// the caller connects the new endpoints, which subscribe afresh.
+	for _, s := range stale {
+		if cli := s.host.GetClient(); cli != nil {
+			cli.HaltSubscriptionsForInstance(s.instance)
+		}
 	}
 	return made
 }
 
+func (mux *Multiplexer) newDiscoveredEndpoint(id, hostID, instance string, host *YamcsHost) *YamcsEndpoint {
+	cfg := &config.YamcsEndpointConfiguration{ID: id, Name: id, Host: hostID, Instance: instance}
+	ep := mux.newEndpoint(id, cfg, host)
+	ep.Discovered = true
+	return ep
+}
+
+// warnCollision logs, once rather than at every listing, that a host's
+// instance did not get endpoint ID id because something else has it;
+// resolveCollision forgets it once the instance gets the ID. Called with
+// SyncMux held.
+func (mux *Multiplexer) warnCollision(id string, host *YamcsHost, instance, msg string, args ...any) {
+	key := collisionKey(id, host, instance)
+	if mux.collisions[key] {
+		return
+	}
+	if mux.collisions == nil {
+		mux.collisions = map[string]bool{}
+	}
+	mux.collisions[key] = true
+	backend.Logger.Warn(msg, append([]any{"endpoint", id, "host", host.Name(), "instance", instance}, args...)...)
+}
+
+func (mux *Multiplexer) resolveCollision(id string, host *YamcsHost, instance string) {
+	delete(mux.collisions, collisionKey(id, host, instance))
+}
+
+func collisionKey(id string, host *YamcsHost, instance string) string {
+	return id + "|" + host.Name() + "|" + instance
+}
+
 // runDiscovery lists a discovering host's instances every discoveryInterval
 // while it is connected and sets up the endpoints it finds, until the host's
-// connection manager stops.
+// connection manager stops or the Multiplexer is disposed.
 func (mux *Multiplexer) runDiscovery(hostID string, host *YamcsHost) {
 	ticker := time.NewTicker(discoveryInterval)
 	defer ticker.Stop()
+	done := mux.lifetime().Done()
 	for {
 		select {
 		case <-host.stopManager:
+			return
+		case <-done:
 			return
 		case <-ticker.C:
 		}
@@ -98,19 +218,30 @@ func (mux *Multiplexer) refreshHost(hostID string, host *YamcsHost) {
 	if cli == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	// Under the Multiplexer's lifetime, so Dispose cancels a listing in flight.
+	ctx, cancel := context.WithTimeout(mux.lifetime(), 20*time.Second)
 	defer cancel()
+	wasRunning := host.runningInstances()
 	if err := resolveHostInstances(ctx, host, cli); err != nil {
-		backend.Logger.Warn("Could not list instances", "host", host.Name(), "error", err)
+		if ctx.Err() == nil {
+			backend.Logger.Warn("Could not list instances", "host", host.Name(), "error", err)
+		}
 		return
 	}
 	errs := map[string]error{}
-	for _, e := range mux.discoverEndpoints(hostID, host) {
+	for _, e := range mux.discoverEndpoints(hostID, host, wasRunning) {
 		mux.connectEndpoint(ctx, e.ID, e.Endpoint, host, cli, true, errs)
 	}
 	for id, err := range errs {
 		backend.Logger.Warn("Could not set up discovered endpoint", "endpoint", id, "host", host.Name(), "error", err)
 	}
+}
+
+// InstanceRunning reports whether the endpoint's host is connected and runs
+// its instance, as of the host's last listing.
+func (ep *YamcsEndpoint) InstanceRunning() bool {
+	host := ep.GetHost()
+	return host != nil && ep.Configuration != nil && host.hasRunningInstance(ep.Configuration.Instance)
 }
 
 // Labels returns the labels of the endpoint's Yamcs instance (e.g. Oasis's
