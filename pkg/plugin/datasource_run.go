@@ -65,9 +65,11 @@ func scaleTickerIntervalByReplay(endpoint *source.YamcsEndpoint, baseInterval ti
 // that still needs it, e.g. RunSubscriptionStream) along with a context
 // derived from ctx that is also cancelled - with cause
 // backend.DownstreamErrorf("yamcs client disconnected") - the instant the
-// connection is lost, so callers can rely solely on
+// connection is lost, or when the endpoint is retired (replaced by instance
+// discovery, see source.YamcsEndpoint.Retired) so Grafana Live runs the
+// stream again against the current endpoint. Callers can rely solely on
 // `case <-ctx.Done(): return context.Cause(ctx)` in their select loop for
-// both panel-close and connection-loss, with no extra channel or re-check
+// panel-close, connection-loss and retirement, with no extra channel or re-check
 // needed. The returned cancel func must be deferred by the caller to stop the
 // small watcher goroutine once the stream ends.
 //
@@ -88,6 +90,8 @@ func beginStreamGuard(ctx context.Context, endpoint *source.YamcsEndpoint) (cont
 		case <-streamCtx.Done():
 		case <-yamcs.Disconnected():
 			cancel(backend.DownstreamErrorf("yamcs client disconnected"))
+		case <-endpoint.Retired():
+			cancel(backend.DownstreamErrorf("endpoint %s was replaced; reconnecting", endpoint.ID))
 		}
 	}()
 	return streamCtx, yamcs, func() { cancel(nil) }, nil

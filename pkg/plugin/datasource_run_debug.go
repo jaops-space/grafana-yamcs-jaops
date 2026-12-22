@@ -64,7 +64,8 @@ func RunDemandsStream(ctx context.Context,
 	// active streams and when they last received a value) - it doesn't depend
 	// on the WebSocket connection itself, so it intentionally keeps running
 	// across disconnects/reconnects and only exits when the panel is closed
-	// (ctx cancelled).
+	// (ctx cancelled) or the endpoint is retired (replaced by instance
+	// discovery), so it is run again against the current one.
 	ticker := time.NewTicker(time.Second)
 
 	defer ticker.Stop()
@@ -73,6 +74,8 @@ func RunDemandsStream(ctx context.Context,
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-endpoint.Retired():
+			return backend.DownstreamErrorf("endpoint %s was replaced; reconnecting", endpoint.ID)
 		case <-ticker.C:
 
 			streamPaths := make([]string, 0)
