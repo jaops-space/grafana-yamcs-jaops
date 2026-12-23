@@ -248,7 +248,9 @@ func (d *Datasource) applyConnectivityChecks(
 		details.Endpoints[epID] = okStatus()
 	}
 
+	endpointsOfHost := map[string]int{}
 	for epID, ep := range testMux.ListEndpoints() {
+		endpointsOfHost[ep.Configuration.Host]++
 		if !ep.Discovered {
 			continue
 		}
@@ -259,6 +261,16 @@ func (d *Datasource) applyConnectivityChecks(
 			continue
 		}
 		details.Endpoints[epID] = okStatus()
+	}
+
+	// A discovering host that is reachable but runs no instance (and has no
+	// endpoint configured) serves nothing yet: say so rather than "ok".
+	for hostID, host := range cfg.Hosts {
+		if !host.DiscoverInstances || endpointsOfHost[hostID] > 0 || details.Hosts[hostID].Status != "ok" {
+			continue
+		}
+		details.Hosts[hostID] = warningStatus("Discovers instances, but none is running")
+		details.WarningHosts = append(details.WarningHosts, healthHostName(hostID, host))
 	}
 
 	return nil
