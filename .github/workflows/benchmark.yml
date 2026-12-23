@@ -218,6 +218,9 @@ jobs:
                   fi
             - name: Build plugin for Grafana benchmark
               run: |
+                  # The base checkout lives inside the workspace, and webpack's entry glob
+                  # (**/src/**/plugin.json) would also bundle its panels. Its results are saved.
+                  rm -rf benchmark-base-source
                   pnpm run build
                   go run github.com/magefile/mage -v buildAll
                   go build -o dist/gpx_grafana_yamcs_jaops_linux_amd64 -tags "arrow_json_stdlib benchmark" ./pkg
