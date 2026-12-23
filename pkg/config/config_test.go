@@ -59,3 +59,30 @@ func TestInvalidHostAddressIsNotIncludedInDisplayNameOrValidationError(t *testin
 		t.Fatalf("validation error exposed host credentials: %q", err)
 	}
 }
+
+func TestHostAliases(t *testing.T) {
+	h := &YamcsHostConfiguration{Path: "localhost:8090", Aliases: map[string]string{"fm1": "sat-1", "fm2": "bad/id"}}
+	if got := h.EndpointID("fm1"); got != "sat-1" {
+		t.Errorf("alias: %s", got)
+	}
+	if got := h.EndpointID("fm2"); got != "fm2" {
+		t.Errorf("invalid alias used: %s", got)
+	}
+	if got := h.EndpointID("other"); got != "other" {
+		t.Errorf("no alias: %s", got)
+	}
+
+	if err := h.Validate(nil); err == nil || !strings.Contains(err.Error(), `"bad/id"`) {
+		t.Errorf("invalid alias not reported: %v", err)
+	}
+
+	h.Aliases = map[string]string{"fm1": "sat", "fm2": "sat"}
+	if err := h.Validate(nil); err == nil || !strings.Contains(err.Error(), "fm1 and fm2") {
+		t.Errorf("duplicate alias not reported: %v", err)
+	}
+
+	h.Aliases = map[string]string{"fm1": "sat-1.a_b", "fm2": "sat-2"}
+	if err := h.Validate(nil); err != nil {
+		t.Errorf("valid aliases rejected: %v", err)
+	}
+}

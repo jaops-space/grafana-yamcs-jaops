@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 )
@@ -52,12 +53,21 @@ type YamcsHostConfiguration struct {
 	Aliases map[string]string `json:"aliases"`
 }
 
-// EndpointID returns the ID of the endpoint discovered for an instance.
+// EndpointID returns the ID of the endpoint discovered for an instance. An
+// invalid alias (see ValidEndpointID) is ignored.
 func (hcfg *YamcsHostConfiguration) EndpointID(instance string) string {
-	if a, ok := hcfg.Aliases[instance]; ok && a != "" {
+	if a, ok := hcfg.Aliases[instance]; ok && ValidEndpointID(a) {
 		return a
 	}
 	return instance
+}
+
+var endpointIDRegex = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+// ValidEndpointID reports whether id can name an endpoint alias: it ends up
+// in Grafana Live channel paths, so only letters, digits, '_', '.' and '-'.
+func ValidEndpointID(id string) bool {
+	return endpointIDRegex.MatchString(id)
 }
 
 func (hcfg *YamcsHostConfiguration) DisplayName() string {
