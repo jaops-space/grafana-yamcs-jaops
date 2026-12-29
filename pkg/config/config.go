@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 )
@@ -40,6 +41,33 @@ type YamcsHostConfiguration struct {
 	Auth        bool   `json:"authEnabled"`
 	Username    string `json:"username"`
 	Protobuf    bool   `json:"protobuf"`
+
+	// DiscoverInstances makes an endpoint for each instance of the host,
+	// on its realtime processor. The endpoint's ID is the instance's name,
+	// or its alias if Aliases has one. The endpoints are kept up to date
+	// while the datasource runs. An endpoint configured by hand takes
+	// precedence over a discovered one with the same ID.
+	DiscoverInstances bool `json:"discoverInstances"`
+	// Aliases maps an instance name to the ID of its discovered endpoint
+	// (e.g. fm1: sat-1), so dashboards made elsewhere work unchanged.
+	Aliases map[string]string `json:"aliases"`
+}
+
+// EndpointID returns the ID of the endpoint discovered for an instance. An
+// invalid alias (see ValidEndpointID) is ignored.
+func (hcfg *YamcsHostConfiguration) EndpointID(instance string) string {
+	if a, ok := hcfg.Aliases[instance]; ok && ValidEndpointID(a) {
+		return a
+	}
+	return instance
+}
+
+var endpointIDRegex = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+// ValidEndpointID reports whether id can name an endpoint alias: it ends up
+// in Grafana Live channel paths, so only letters, digits, '_', '.' and '-'.
+func ValidEndpointID(id string) bool {
+	return endpointIDRegex.MatchString(id)
 }
 
 func (hcfg *YamcsHostConfiguration) DisplayName() string {

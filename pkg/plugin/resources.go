@@ -33,10 +33,16 @@ func (d *Datasource) handleFetchSources(w http.ResponseWriter, req *http.Request
 	}
 
 	response := make(map[string]any)
-	for endpointID, endpoint := range d.multiplexer.Endpoints {
-		object := map[string]any{}
-		object["name"] = endpoint.Name()
-		object["description"] = endpoint.Configuration.Description
+	// A snapshot: discovery adds endpoints while the datasource runs.
+	for endpointID, endpoint := range d.multiplexer.ListEndpoints() {
+		object := map[string]any{
+			"name":        endpoint.Name(),
+			"description": endpoint.Configuration.Description,
+			"instance":    endpoint.Configuration.Instance,
+			"host":        endpoint.Configuration.Host,
+			"labels":      endpoint.Labels(),
+			"discovered":  endpoint.Discovered,
+		}
 		object["online"] = false
 
 		cli, err := endpoint.GetClient()
@@ -52,13 +58,19 @@ func (d *Datasource) handleFetchSources(w http.ResponseWriter, req *http.Request
 				}
 			}
 
-			online := connected && status.Status == "ok"
+			// The health check only covers endpoints that exist when it runs;
+			// a discovered endpoint's instance may have stopped since.
+			instanceDown := endpoint.Discovered && connected && !endpoint.InstanceRunning()
+
+			online := connected && status.Status == "ok" && !instanceDown
 			object["online"] = online
 
 			if status.Status != "ok" && status.Message != "" {
 				object["error"] = status.Message
 			} else if !connected {
 				object["error"] = "websocket not connected"
+			} else if instanceDown {
+				object["error"] = "instance not running"
 			}
 		}
 		response[endpointID] = object

@@ -30,6 +30,22 @@ type Multiplexer struct {
 	Secure    *config.YamcsSecureConfiguration
 
 	SyncMux sync.RWMutex
+
+	// collisions holds the discovered endpoint ID conflicts already logged
+	// (see warnCollision). Guarded by SyncMux.
+	collisions map[string]bool
+
+	// life is cancelled by Dispose; background discovery runs under it, so
+	// no listing outlives the Multiplexer. Made on first use (see lifetime).
+	life     context.Context
+	stopLife context.CancelFunc
+	lifeOnce sync.Once
+}
+
+// lifetime returns a context cancelled when the Multiplexer is disposed.
+func (mux *Multiplexer) lifetime() context.Context {
+	mux.lifeOnce.Do(func() { mux.life, mux.stopLife = context.WithCancel(context.Background()) })
+	return mux.life
 }
 
 // hostEndpoint pairs an endpoint's config ID with the endpoint itself, for
@@ -142,25 +158,30 @@ func NewMultiplexerWithContext(ctx context.Context, cfg *config.YamcsPluginConfi
 			return nil, exception.New(fmt.Sprintf("Host %s (for endpoint %s) not found", endpointHostID, endpointID), "ENDPOINT_HOST_NOT_FOUND")
 		}
 
-		mux.Endpoints[endpointID] = &YamcsEndpoint{
-			Configuration:         endpointCfg,
-			Multiplexer:           mux,
-			Host:                  host,
-			Parameters:            make(map[string]*ParameterDemand),
-			Events:                make(map[string]*BroadcastStreamDemand[*events.Event]),
-			CommandHistorySignals: make(map[string]*BroadcastStreamDemand[*commanding.CommandHistoryEntry]),
-			Alarms:                make(map[string][]*alarms.AlarmData),
-			AlarmSignals:          make(map[string]chan struct{}),
-			LinkSignals:           make(map[string]*BroadcastStreamDemand[*links.LinkEvent]),
-			AlarmCache:            make(map[string]*alarms.AlarmData),
-			EventsRing:            types.NewRing[*events.Event](BroadcastRingCapacity),
-			CommandHistoryRing:    types.NewRing[*commanding.CommandHistoryEntry](BroadcastRingCapacity),
-			LinksRing:             types.NewRing[*links.LinkEvent](BroadcastRingCapacity),
-			ID:                    endpointID,
-		}
+		mux.Endpoints[endpointID] = mux.newEndpoint(endpointID, endpointCfg, host)
 	}
 
 	return mux, nil
+}
+
+// newEndpoint makes an endpoint of a host, not connected yet.
+func (mux *Multiplexer) newEndpoint(endpointID string, endpointCfg *config.YamcsEndpointConfiguration, host *YamcsHost) *YamcsEndpoint {
+	return &YamcsEndpoint{
+		Configuration:         endpointCfg,
+		Multiplexer:           mux,
+		Host:                  host,
+		Parameters:            make(map[string]*ParameterDemand),
+		Events:                make(map[string]*BroadcastStreamDemand[*events.Event]),
+		CommandHistorySignals: make(map[string]*BroadcastStreamDemand[*commanding.CommandHistoryEntry]),
+		Alarms:                make(map[string][]*alarms.AlarmData),
+		AlarmSignals:          make(map[string]chan struct{}),
+		LinkSignals:           make(map[string]*BroadcastStreamDemand[*links.LinkEvent]),
+		AlarmCache:            make(map[string]*alarms.AlarmData),
+		EventsRing:            types.NewRing[*events.Event](BroadcastRingCapacity),
+		CommandHistoryRing:    types.NewRing[*commanding.CommandHistoryEntry](BroadcastRingCapacity),
+		LinksRing:             types.NewRing[*links.LinkEvent](BroadcastRingCapacity),
+		ID:                    endpointID,
+	}
 }
 
 func (mux *Multiplexer) GetEndpoint(endpointID string) (*YamcsEndpoint, error) {
@@ -209,6 +230,9 @@ func (mux *Multiplexer) StartConnectionManagers() {
 
 	for hostID, host := range hosts {
 		host.startConnectionManager(context.Background(), hostID, mux.finishHostConnect)
+		if host.Configuration != nil && host.Configuration.DiscoverInstances {
+			host.discoveryOnce.Do(func() { go mux.runDiscovery(hostID, host) })
+		}
 	}
 }
 
@@ -223,8 +247,7 @@ func resolveHostInstances(ctx context.Context, host *YamcsHost, cli *client.Yamc
 		return err
 	}
 
-	host.mu.Lock()
-	defer host.mu.Unlock()
+	known := make(map[string]*YamcsHostInstance, len(instances))
 	for _, instance := range instances {
 		hostInstance := &YamcsHostInstance{
 			Instance:   instance,
@@ -233,8 +256,11 @@ func resolveHostInstances(ctx context.Context, host *YamcsHost, cli *client.Yamc
 		for _, processor := range instance.Processors {
 			hostInstance.Processors[processor.GetName()] = processor
 		}
-		host.Instances[instance.GetName()] = hostInstance
+		known[instance.GetName()] = hostInstance
 	}
+	host.mu.Lock()
+	host.Instances = known
+	host.mu.Unlock()
 	return nil
 }
 
@@ -253,6 +279,8 @@ func (mux *Multiplexer) finishHostConnect(ctx context.Context, hostID string, ho
 		backend.Logger.Warn("Could not list instances after connect", "host", host.Name(), "error", err)
 		return
 	}
+
+	mux.discoverEndpoints(hostID, host, nil)
 
 	mux.SyncMux.RLock()
 	var hostEndpoints []hostEndpoint
@@ -359,6 +387,7 @@ func (mux *Multiplexer) connectHostSync(
 		return
 	}
 
+	hostEndpoints = append(hostEndpoints, mux.discoverEndpoints(hostID, host, nil)...)
 	for _, e := range hostEndpoints {
 		mux.connectEndpoint(ctx, e.ID, e.Endpoint, host, cli, subscribe, endpointErrors)
 	}
@@ -428,15 +457,28 @@ func (mux *Multiplexer) connectEndpoint(
 	}
 }
 
+// Dispose stops background discovery (cancelling a listing in flight), the
+// hosts' connection managers and clients, and retires every endpoint so
+// streams still using them end.
 func (mux *Multiplexer) Dispose() {
-	for _, host := range mux.Hosts {
+	mux.lifetime()
+	mux.stopLife()
+
+	mux.SyncMux.Lock()
+	hosts, endpoints := mux.Hosts, mux.Endpoints
+	mux.Hosts = make(map[string]*YamcsHost)
+	mux.Endpoints = make(map[string]*YamcsEndpoint)
+	mux.SyncMux.Unlock()
+
+	for _, ep := range endpoints {
+		ep.retire()
+	}
+	for _, host := range hosts {
 		host.stopConnectionManager()
 		if host.Client != nil {
 			host.Client.Close()
 		}
 	}
-	mux.Hosts = make(map[string]*YamcsHost)
-	mux.Endpoints = make(map[string]*YamcsEndpoint)
 }
 
 // GetSecureData returns the secure (credential) configuration for a given

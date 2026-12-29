@@ -1,9 +1,68 @@
 import { GrafanaTheme2 } from '@grafana/data';
 import { Box, Button, Checkbox, Field, Icon, Input, Modal, Stack, Text, TextArea, useStyles2 } from '@grafana/ui';
 import { css } from '@emotion/css';
-import React, { ChangeEvent, useState } from 'react';
+import React, { ChangeEvent, useEffect, useState } from 'react';
 import { Configuration, ItemStatus } from '../types';
 import { getStatusView } from './tools';
+
+export function aliasesToText(aliases?: Record<string, string>): string {
+    return Object.entries(aliases ?? {})
+        .map(([instance, id]) => `${instance}=${id}`)
+        .join('\n');
+}
+
+export function textToAliases(text: string): Record<string, string> {
+    const aliases: Record<string, string> = {};
+    for (const line of text.split('\n')) {
+        const [instance, id] = line.split('=').map((s) => s.trim());
+        if (instance && id) {
+            aliases[instance] = id;
+        }
+    }
+    return aliases;
+}
+
+// Aliases end up in Grafana Live channel paths; the backend ignores others.
+const ALIAS_ID = /^[A-Za-z0-9_.-]+$/;
+
+/** Problems with the alias lines, one message each (empty when all is well). */
+export function aliasProblems(text: string): string[] {
+    const problems: string[] = [];
+    const instances = new Set<string>();
+    const instanceOfId = new Map<string, string>();
+    text.split('\n').forEach((line, i) => {
+        if (!line.trim()) {
+            return;
+        }
+        const [instance, id, ...rest] = line.split('=').map((s) => s.trim());
+        if (!instance || !id || rest.length > 0) {
+            problems.push(`Line ${i + 1}: expected instance=ID`);
+            return;
+        }
+        if (!ALIAS_ID.test(id)) {
+            problems.push(`Line ${i + 1}: "${id}" may only use letters, digits, _ . and -`);
+            return;
+        }
+        if (instances.has(instance)) {
+            problems.push(`Line ${i + 1}: ${instance} already has an alias`);
+            return;
+        }
+        instances.add(instance);
+        const other = instanceOfId.get(id);
+        if (other) {
+            problems.push(`Line ${i + 1}: "${id}" is already the alias of ${other}`);
+            return;
+        }
+        instanceOfId.set(id, instance);
+    });
+    return problems;
+}
+
+function sameAliases(a?: Record<string, string>, b?: Record<string, string>): boolean {
+    const ea = Object.entries(a ?? {});
+    const eb = b ?? {};
+    return ea.length === Object.keys(eb).length && ea.every(([k, v]) => eb[k] === v);
+}
 
 interface Props {
     onChange: (index: string, key: string, value: any) => void;
@@ -78,6 +137,14 @@ const getStyles = (theme: GrafanaTheme2) => ({
 export default function ConfigHost({ index, data, onChange, removeHost, setSecure, getSecure, status }: Props) {
     const styles = useStyles2(getStyles);
     const host = data.hosts[index];
+    const [aliasText, setAliasText] = useState(() => aliasesToText(host?.aliases));
+    const aliases = host?.aliases;
+    // Follow aliases changed from outside (config import, reset), but not
+    // while what is typed already says the same (partial lines, spacing).
+    useEffect(() => {
+        setAliasText((text) => (sameAliases(textToAliases(text), aliases) ? text : aliasesToText(aliases)));
+    }, [aliases]);
+    const aliasErrors = aliasProblems(aliasText);
     const password = getSecure(index, 'password');
     const [editing, setEditing] = useState(false);
 
@@ -196,6 +263,14 @@ export default function ConfigHost({ index, data, onChange, removeHost, setSecur
                         )}
 
                         <Checkbox
+                            value={Boolean(host.discoverInstances)}
+                            onChange={(e: ChangeEvent<HTMLInputElement>) =>
+                                onChange(index, 'discoverInstances', e.target.checked)
+                            }
+                            label="Discover instances: an endpoint per instance, named after it"
+                        />
+
+                        <Checkbox
                             value={host.authEnabled}
                             onChange={(e: ChangeEvent<HTMLInputElement>) =>
                                 onChange(index, 'authEnabled', e.target.checked)
@@ -203,6 +278,24 @@ export default function ConfigHost({ index, data, onChange, removeHost, setSecur
                             label="Enable Basic Authentication"
                         />
                     </Stack>
+
+                    {host.discoverInstances && (
+                        <Field
+                            label="Aliases"
+                            description="One per line, instance=endpoint ID (fm1=sat-1): the ID a discovered instance gets, so dashboards made elsewhere work unchanged."
+                            invalid={aliasErrors.length > 0}
+                            error={aliasErrors.join('; ')}
+                        >
+                            <TextArea
+                                value={aliasText}
+                                rows={3}
+                                onChange={(e: ChangeEvent<HTMLTextAreaElement>) => {
+                                    setAliasText(e.target.value);
+                                    onChange(index, 'aliases', textToAliases(e.target.value));
+                                }}
+                            />
+                        </Field>
+                    )}
 
                     {host.authEnabled && (
                         <div className={styles.formGrid}>

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -25,6 +26,20 @@ func (h *YamcsHostConfiguration) Validate(y *YamcsPluginConfiguration) error {
 		if strings.TrimSpace(h.Username) == "" {
 			errs = append(errs, "username is required when authEnabled=true")
 		}
+	}
+
+	instanceOf := map[string]string{}
+	for _, instance := range sortedKeys(h.Aliases) {
+		id := h.Aliases[instance]
+		if !ValidEndpointID(id) {
+			errs = append(errs, fmt.Sprintf("alias %q of instance %s may only use letters, digits, '_', '.' and '-'", id, instance))
+			continue
+		}
+		if other, dup := instanceOf[id]; dup {
+			errs = append(errs, fmt.Sprintf("alias %q is used by instances %s and %s", id, other, instance))
+			continue
+		}
+		instanceOf[id] = instance
 	}
 
 	if len(errs) > 0 {
@@ -56,6 +71,15 @@ func (e *YamcsEndpointConfiguration) Validate(y *YamcsPluginConfiguration) error
 // ---------------------------------------------------------------------
 // Helper
 // ---------------------------------------------------------------------
+
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
 
 // isValidYamcsURL does basic sanity checks on Yamcs base URL/path
 func isValidHostPort(s string) bool {

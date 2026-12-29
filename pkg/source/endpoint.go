@@ -8,6 +8,7 @@ import (
 	"github.com/jaops-space/grafana-yamcs-jaops/api/yamcs/protobuf/alarms"
 	"github.com/jaops-space/grafana-yamcs-jaops/api/yamcs/protobuf/commanding"
 	"github.com/jaops-space/grafana-yamcs-jaops/api/yamcs/protobuf/events"
+	"github.com/jaops-space/grafana-yamcs-jaops/api/yamcs/protobuf/instances"
 	"github.com/jaops-space/grafana-yamcs-jaops/api/yamcs/protobuf/links"
 	"github.com/jaops-space/grafana-yamcs-jaops/pkg/config"
 	"github.com/jaops-space/grafana-yamcs-jaops/pkg/utils/types"
@@ -42,6 +43,16 @@ type YamcsEndpoint struct {
 
 	ID         string
 	Parameters map[string]*ParameterDemand
+	// Discovered: made by instance discovery, not configured.
+	Discovered bool
+
+	// retired is closed once the endpoint has been replaced in (or removed
+	// from) the Multiplexer, e.g. its discovered instance moved to another
+	// host or restarted. Streams watch it to end, so Grafana Live runs them
+	// again against the endpoint now registered under the same ID.
+	retired     chan struct{}
+	retiredInit sync.Once
+	retireOnce  sync.Once
 
 	// Events/CommandHistorySignals/LinkSignals are instance-wide broadcast
 	// streams: every stream (panel) watching a given type sees the exact
@@ -107,8 +118,46 @@ func (ep *YamcsEndpoint) GetHost() *YamcsHost {
 	return ep.Host
 }
 
+// errEndpointRetired is returned for an endpoint that has been replaced, so
+// a stream still holding it ends and is run again with the current one.
+var errEndpointRetired = errors.New("endpoint was replaced; reconnecting")
+
+// retiredChan makes the channel on first use, without ep.mu: GetClient,
+// which checks it, is called with ep.mu held.
+func (ep *YamcsEndpoint) retiredChan() chan struct{} {
+	ep.retiredInit.Do(func() { ep.retired = make(chan struct{}) })
+	return ep.retired
+}
+
+// Retired is closed once the endpoint has been replaced or removed.
+func (ep *YamcsEndpoint) Retired() <-chan struct{} {
+	return ep.retiredChan()
+}
+
+// IsRetired reports whether the endpoint has been replaced or removed.
+func (ep *YamcsEndpoint) IsRetired() bool {
+	select {
+	case <-ep.Retired():
+		return true
+	default:
+		return false
+	}
+}
+
+// retire marks the endpoint replaced, ending the streams that use it. From
+// then on GetClient fails, so the streams' cleanup never touches
+// subscriptions that a replacement endpoint may have made on the same host.
+func (ep *YamcsEndpoint) retire() {
+	ch := ep.retiredChan()
+	ep.retireOnce.Do(func() { close(ch) })
+}
+
 // GetClient attemps to grab host and its client, returns an error if either failed
 func (ep *YamcsEndpoint) GetClient() (*client.YamcsClient, error) {
+
+	if ep.IsRetired() {
+		return nil, errEndpointRetired
+	}
 
 	host := ep.GetHost()
 	if host == nil {
@@ -181,6 +230,9 @@ func (ep *YamcsEndpoint) GetProcessorName() string {
 // issuing a doomed historical-data request against a host/instance that is
 // already known, in memory, to be unavailable.
 func (ep *YamcsEndpoint) EnsureReady() error {
+	if ep.IsRetired() {
+		return errEndpointRetired
+	}
 	host := ep.GetHost()
 	if host == nil {
 		return errors.New("host not found")
@@ -194,6 +246,9 @@ func (ep *YamcsEndpoint) EnsureReady() error {
 	instance, err := ep.GetInstance()
 	if err != nil {
 		return err
+	}
+	if ep.Discovered && instance.GetState() != instances.YamcsInstance_RUNNING {
+		return errors.New("instance " + ep.Configuration.Instance + " is not running")
 	}
 
 	if ep.Configuration.Processor != "" {

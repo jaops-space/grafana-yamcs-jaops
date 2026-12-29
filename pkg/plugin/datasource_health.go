@@ -122,8 +122,8 @@ func (d *Datasource) validateConfigItems(y *config.YamcsPluginConfiguration) (*H
 		return details, true, fmt.Errorf("no hosts configured")
 	}
 
-	if len(y.Endpoints) == 0 {
-		return details, true, fmt.Errorf("no endpoints configured")
+	if len(y.Endpoints) == 0 && !source.Discovers(y) {
+		return details, true, fmt.Errorf("no endpoints configured (and no host discovers instances)")
 	}
 
 	for hostID, host := range y.Hosts {
@@ -207,7 +207,7 @@ func (d *Datasource) applyConnectivityChecks(
 		connectivityCfg.Endpoints[epID] = ep
 	}
 
-	if len(connectivityCfg.Endpoints) == 0 {
+	if len(connectivityCfg.Endpoints) == 0 && !source.Discovers(cfg) {
 		return nil
 	}
 
@@ -246,6 +246,31 @@ func (d *Datasource) applyConnectivityChecks(
 			continue
 		}
 		details.Endpoints[epID] = okStatus()
+	}
+
+	endpointsOfHost := map[string]int{}
+	for epID, ep := range testMux.ListEndpoints() {
+		endpointsOfHost[ep.Configuration.Host]++
+		if !ep.Discovered {
+			continue
+		}
+		details.TotalEndpoints++
+		if err, hasError := epsErrors[epID]; hasError {
+			details.Endpoints[epID] = errorStatus(connectionFailureMessage(err))
+			details.ErrorEndpoints = append(details.ErrorEndpoints, epID)
+			continue
+		}
+		details.Endpoints[epID] = okStatus()
+	}
+
+	// A discovering host that is reachable but runs no instance (and has no
+	// endpoint configured) serves nothing yet: say so rather than "ok".
+	for hostID, host := range cfg.Hosts {
+		if !host.DiscoverInstances || endpointsOfHost[hostID] > 0 || details.Hosts[hostID].Status != "ok" {
+			continue
+		}
+		details.Hosts[hostID] = warningStatus("Discovers instances, but none is running")
+		details.WarningHosts = append(details.WarningHosts, healthHostName(hostID, host))
 	}
 
 	return nil

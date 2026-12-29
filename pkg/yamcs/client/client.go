@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -349,6 +350,47 @@ func (client *YamcsClient) clearAllSubscriptions() {
 	// A fresh connection deserves a fresh attempt, regardless of how the
 	// previous one ended.
 	client.subscribeCooldowns = make(map[string]time.Time)
+}
+
+// HaltSubscriptionsForInstance halts and removes every subscription of any
+// kind registered for the instance, and clears its subscribe cooldowns, so
+// the instance can be subscribed again from scratch: after it restarted, or
+// after the endpoint whose listeners those subscriptions feed was replaced.
+func (client *YamcsClient) HaltSubscriptionsForInstance(instance string) {
+	var halts []func()
+	client.subsMu.RLock()
+	for _, s := range client.ParameterSubscriptions {
+		if s.Instance == instance {
+			halts = append(halts, s.Halt)
+		}
+	}
+	for _, s := range client.ProcessorSubscriptions {
+		if s.Instance == instance {
+			halts = append(halts, s.Halt)
+		}
+	}
+	for _, s := range client.TimeSubscriptions {
+		if s.Instance == instance {
+			halts = append(halts, s.Halt)
+		}
+	}
+	client.subsMu.RUnlock()
+	for _, halt := range halts {
+		halt()
+	}
+	client.HaltEventSubscriptionsForInstance(instance)
+	client.HaltCommandHistorySubscriptionsForInstance(instance)
+	client.HaltLinkSubscriptionsForInstance(instance)
+	client.HaltAlarmSubscriptionsForInstance(instance)
+	client.HaltGlobalAlarmStatusSubscriptionsForInstance(instance)
+
+	client.subsMu.Lock()
+	for key := range client.subscribeCooldowns {
+		if parts := strings.SplitN(key, "|", 3); len(parts) == 3 && parts[1] == instance {
+			delete(client.subscribeCooldowns, key)
+		}
+	}
+	client.subsMu.Unlock()
 }
 
 // subscribeFailureCooldown is how long a subscribe attempt for a given
