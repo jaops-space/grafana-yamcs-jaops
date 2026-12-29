@@ -24,6 +24,11 @@ updates:
         update-types:
           - patch
           - minor
+      # One PR for all Go security fixes instead of one per advisory.
+      go-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
 
   - package-ecosystem: npm
     directory: "/"
@@ -36,11 +41,23 @@ updates:
     allow:
       - dependency-type: "production"
     labels: []
+    # @grafana/ui's npm `latest` tag points to 100.0.0, so Dependabot treats every
+    # @grafana/ui update as a major bump and drops it from the patch/minor group while
+    # bumping the rest of @grafana/*. Two @grafana/data copies then break the build (#130).
+    ignore:
+      - dependency-name: "@grafana/ui"
+        versions:
+          - ">=100.0.0"
     groups:
       npm-patch-minor:
         update-types:
           - patch
           - minor
+      # One PR for all npm security fixes instead of one per advisory.
+      npm-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
 
   - package-ecosystem: docker
     directory: "/"
