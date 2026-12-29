@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog], and this project follows [Semantic Ve
 
 ## [Unreleased]
 
+### Added
+
+- **Directional pad layout for the Commanding panel.** Arranges five commands as forward, left, stop, right and reverse in a 3×3 grid, and shows an error if the panel doesn't have exactly five commands.
+- **Waiting message for the Image panel.** An optional "Waiting message" option shows a compact waiting state instead of the setup guide until the first image arrives.
+
+### Changed
+
+- **Command buttons have accessible labels.** Each button's aria-label uses its label or tooltip, with dashboard variables filled in, and falls back to the command name.
+
+### Fixed
+
+- **Parameters without MDB alarm limits no longer show as green.** They now use a neutral text color, so missing limits can't be mistaken for healthy data. This includes live streams, where the lowest threshold step used to lose its −∞ value.
+
 ## [1.1.11] - 2026-11-14
 
 ### Fixed
